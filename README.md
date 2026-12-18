@@ -3,7 +3,7 @@
 A QOS desktop app: a minimalist text editor for FP-RISC and qsh, with builds and live checks.
 
 It is an ordinary QOS SDK project (see QOS `docs/2026-12-18-REAL-APPS.md`):
-it builds with the installed SDK alone (0.9.0) and imports only the public
+it builds with the installed SDK alone (0.9.2) and imports only the public
 `qos/desktop`, `qos/ui`, `qos/scene`, `qos/editbuf`, `qos/program` and `qos/qsh` modules.
 
 Permissions (`qos.toml`): `"/" = "read"`, `"/home"` and `"/tmp"` `= "write"`, `"/services/compiler" = "use"`. A job outside them is refused with a
