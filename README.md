@@ -20,4 +20,4 @@ Keys: ^S save, ^shift-S save as, ^O open, ^N new, ^F find, ^G go to line, ^Z/^Y 
 
 Builds and live checks need the compiler daemon (`qos-fprd`) on `$FPRD_SOCK`; `qos run` does not start one yet, and without it the Editor says "no compiler server".
 
-Not here yet: ^R (running a program as its own process) needs a process API the SDK does not offer; nor live preferences or the control endpoints of the onboard Editor.
+^R runs a program with a `main` as a confined process of its own (SDK 0.9.2): its output goes to the output panel and ^R again stops it. Not here yet: running a program with an `app` (it needs a window), live preferences or the control endpoints of the onboard Editor.

@@ -13,6 +13,9 @@
 #   Tab / ^] indent  ^[ outdent  ^F find (Enter: next)  ^G go to line
 #   ^B build: the buffer through the compiler (the Compile job), the
 #   diagnostics in the output panel, the caret on the first error
+#   ^R run: a program with a `main` built and started as a confined process
+#   of its own (the Start job); what it prints goes to the output panel, and
+#   ^R again stops it. It ends with the Editor.
 #   ^J show or hide the output panel
 #   live checks: a moment after the typing stops, the compiler's front end
 #   marks the gutter, counts the problems in the header, and names the one
@@ -25,10 +28,11 @@
 # and its unsaved changes. A save writes a safety copy first and reads the
 # file back.
 #
-# Not here yet: ^R (running a program as a process of its own) needs a
-# process API the SDK does not offer.
+# Not here yet: running a program with an `app` (std/hosted's shape) needs a
+# window for its frames.
 #
-# Permissions (qos.toml): read /, write /home and /tmp, use /services/compiler.
+# Permissions (qos.toml): read /, write /home and /tmp, use /services/compiler
+# and /services/process.
 
 D = use "qos/desktop".
 UI = use "qos/ui".
@@ -37,7 +41,8 @@ E = use "qos/editbuf".
 Prog = use "qos/program".
 Qsh = use "qos/qsh".
 
-JobKind = Type (OpenDocument | ListDocuments | SaveDocument | KeepSession | BuildSource | RestoreSession | CheckSource).
+JobKind = Type (OpenDocument | ListDocuments | SaveDocument | KeepSession | BuildSource | RestoreSession | CheckSource
+               | RunSource | StartRun | PollRun | StopRun).
 PromptMode = Type (Editing | OpenPrompt | SaveAsPrompt | FindPrompt | GotoPrompt).
 Confirmation = Type (NoConfirmation | DiscardForOpen String | DiscardForNew).
 EditKind = Type (NoEdit | Typing | LineBreak | Clipboard | Structural | Deleting).
@@ -71,7 +76,7 @@ editKey k m | k == D.ctrl D.keyG = (prompt GotoPrompt "" m, Nil).
 editKey k m | k == D.ctrl D.keyJ = ({m | outOpen = not m.outOpen}, Nil).
 editKey k m | k == D.ctrl D.keyB and worksheet m = (refreshSheet m, Nil).
 editKey k m | k == D.ctrl D.keyB = build m.
-editKey k m | k == D.ctrl D.keyR = ({m | msg = "Run is not in this Editor yet (no process API): ^B builds", warn = True}, Nil).
+editKey k m | k == D.ctrl D.keyR = run m.
 editKey k m | k == D.ctrl D.keyZ = (undo m, Nil).
 editKey k m | k == D.ctrl D.keyY = (redo m, Nil).
 editKey k m | k == D.ctrlShift D.keyZ = (redo m, Nil).
@@ -197,7 +202,7 @@ init =
          mode = Editing, query = "", files = Nil, listed = False, pick = 0, findText = "", msg = "", warn = False,
          out = Nil, outOpen = False, confirm = NoConfirmation, pending = [{token = 1, kind = RestoreSession, document = 0, submitted = "", version = 0, path = sessionPath, wrapped = False}],
          diags = Nil, checking = False, checker = True, checkedVersion = 0 - 1,
-         outBack = 0, token = 1, building = False, w = 960, h = 530, focused = True,
+         outBack = 0, token = 1, building = False, running = 0, polling = False, partial = "", heard = 0, w = 960, h = 530, focused = True,
          down = False, capture = 0 - 1, wheel = 0, scroll = 0, dragY = 0, dragScroll = 0, dragged = False},
         [D.Fetch 1 (D.ReadFile sessionPath)]).
 
@@ -335,6 +340,51 @@ build m = if m.building then ({m | msg = "Already building", warn = False}, Nil)
 package m = src = E.toText m.buf;
   if Prog.hasApp m.buf.lines then (True, Prog.wrapApp src) else if Prog.hasMain m.buf.lines then (True, Prog.wrap src) else (False, src).
 buildProfile = "plugin:0:qedbuild".
+
+# ---- running ------------------------------------------------------------------
+# ^R: the buffer packaged as ^B packages a program, built, then started as a
+# process of its own; ticks poll it for what it printed; ^R again stops it.
+run m =
+  if m.running > 0 then issue StopRun 0 "" (D.Stop m.running) {m | msg = "Stopping {name m}", warn = False}
+  else if m.building then ({m | msg = "Already building", warn = False}, Nil)
+  else if not (colored m) then ({m | msg = "Only FP-RISC (.fpr) programs run", warn = True}, Nil)
+  else if Prog.hasApp m.buf.lines then ({m | msg = "Programs with an app need a window: not in this Editor yet (^B builds)", warn = True}, Nil)
+  else if not (Prog.hasMain m.buf.lines) then ({m | msg = "Nothing to run: {name m} has no main", warn = True}, Nil)
+  else
+    issueAs True RunSource m.version m.path (D.Compile runProfile (Prog.wrap (E.toText m.buf)))
+      {m | building = True, checker = True, outOpen = True, outBack = 0, partial = "", out = sayWith m.out ["", "run {name m}: compiling..."], msg = "Building {name m} to run it", warn = False}.
+runBuilt p result m = case result of
+    Ok (D.Text qa) -> issue StartRun 0 "" (D.Start qa) {m | building = False, diags = (if p.version == m.version then Nil else m.diags), msg = "Starting {name m}", warn = False}
+  | Err why -> failedBuild "run" p why m
+  | other -> ({m | building = False, msg = "Run answered oddly", warn = True}, Nil).
+runStarted result m = case result of
+    Ok (D.Started id pid) -> _ = print "editor: run {name m}: started (pid {pid})";
+      ({m | running = id, heard = 0, out = sayWith m.out ["run {name m}: started (pid {pid}) -- ^R stops it"], msg = "Running {name m} -- ^R stops it", warn = False}, Nil)
+  | Err why -> ({m | out = sayWith m.out ["run {name m}: could not start: {why}"], outOpen = True, msg = "Could not start {name m}: {why}", warn = True}, Nil)
+  | other -> ({m | msg = "Run answered oddly", warn = True}, Nil).
+pollRun m = if m.running <= 0 or m.polling then (m, Nil) else issue PollRun 0 "" (D.Poll m.running) {m | polling = True}.
+polled result m = case result of
+    Ok (D.Output text running how) -> if running then (printed text m, Nil) else (ended how (printed text m), Nil)
+  | Err why -> if m.running > 0 then (ended why m, Nil) else (m, Nil)
+  | other -> (m, Nil).
+stopped result m = case result of
+    Ok (D.Output text running how) -> (ended how (printed text m), Nil)
+  | Err why -> (ended why m, Nil)
+  | other -> (ended "stopped" m, Nil).
+# what it printed, a line at a time; an unfinished line waits for the rest
+printed text m = if String.len text == 0 then m else
+  whole = String.cat m.partial text;
+  lines = E.splitLines whole;
+  shown = (if E.endsWith "\n" whole then dropLastEmpty lines else allButLast lines);
+  {m | partial = (if E.endsWith "\n" whole then "" else lastOf lines), out = sayWith m.out shown, heard = m.heard + E.count shown, outOpen = True}.
+ended how m =
+  rest = (if String.len m.partial > 0 then [m.partial] else Nil);
+  _ = print "editor: run {name m}: {how} ({m.heard + E.count rest} lines of output)";
+  {m | running = 0, polling = False, partial = "", out = sayWith m.out (E.append rest ["run {name m}: {how}"]), outOpen = True,
+    msg = (if how == "finished" then "{name m} finished" else "{name m}: {how}"), warn = how != "finished" and how != "stopped"}.
+allButLast : (xs : List String | measure xs) -> List String .
+allButLast xs = case xs of Nil -> Nil | x :: rest -> (if E.count rest == 0 then Nil else x :: allButLast rest).
+dropLastEmpty lines = if lastOf lines == "" then allButLast lines else lines.
 runProfile = "plugin:0:qedrun".
 trimOutput limit lines = n = E.count lines; if n > limit then E.dropN (n - limit) lines else lines.
 # the compiler names the daemon's copy of the source: show the buffer's name
@@ -390,7 +440,11 @@ settle p result m = case p.kind of
   | SaveDocument -> saved p result m
   | KeepSession -> (case result of Ok r -> (m, Nil) | Err why -> ({m | recorded = "", msg = "Could not keep the recovery copy: {why}", warn = True}, Nil))
   | BuildSource -> built p result m
-  | CheckSource -> (checked p result m, Nil).
+  | CheckSource -> (checked p result m, Nil)
+  | RunSource -> runBuilt p result m
+  | StartRun -> runStarted result m
+  | PollRun -> polled result {m | polling = False}
+  | StopRun -> stopped result m.
 restoreSession frame m =
   stop = strIndexOf "\n" frame;
   header = String.sub frame 0 stop;
@@ -542,10 +596,12 @@ problemGo row zs = case zs of
 hasProblem row diags = String.len (problemGo row diags) > 0.
 
 # ---- the session record, kept shortly after the buffer settles ------------------
-tick m = if not m.focused then (m, Nil) else
-  (checking, c1) = liveCheck {m | idle = m.idle + 1};
+tick m =
+  (asked, c0) = pollRun m;
+  if not asked.focused then (asked, c0) else
+  (checking, c1) = liveCheck {asked | idle = asked.idle + 1};
   (kept, c2) = keepSession False checking;
-  (kept, E.append c1 c2).
+  (kept, E.append c0 (E.append c1 c2)).
 
 # ---- the pointer and the wheel ----------------------------------------------------
 pointer x y buttons m =
@@ -705,7 +761,7 @@ pickRows m g zs i = case zs of
 
 bottom m g = if m.mode != Editing then promptBar m g else statusBar m g.
 statusBar m g =
-  hints = (if g.contentW < 520 then "^S save   ^O open" else if worksheet m then "^S save   ^O open   ^B annotate   ^J output" else "^S save   ^O open   ^N new   ^F find   ^B build   ^J output");
+  hints = (if g.contentW < 520 then "^S save   ^O open" else if worksheet m then "^S save   ^O open   ^B annotate   ^J output" else "^S save   ^O open   ^N new   ^F find   ^B build   ^R run   ^J output");
   hintsW = Sc.textWidth hints * (12 * g.s / 1000) / 1000;
   Sc.box [Sc.row, Sc.width g.contentW, Sc.height g.barH, Sc.mid, Sc.gap (12 * g.s / 1000)]
     [status m g (E.imax 1 (g.contentW - hintsW - 24 * g.s / 1000)), Sc.box [Sc.grow] Nil, lbl g 12 dim hints].
