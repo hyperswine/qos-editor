@@ -1,0 +1,20 @@
+manifest = 2
+
+[app]
+id = "editor"
+name = "Editor"
+version = "1.0.0"
+kind = "desktop"
+
+[build]
+entry = "src/editor.fpr"
+target = "qos-portable"
+
+[sdk]
+version = "0.9.0"
+
+[permissions]
+"/" = "read"
+"/home" = "write"
+"/tmp" = "write"
+"/services/compiler" = "use"
