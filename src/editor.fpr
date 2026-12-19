@@ -31,11 +31,20 @@
 # and its unsaved changes. A save writes a safety copy first and reads the
 # file back.
 #
-# Not here yet: running a program with an `app` (std/hosted's shape) needs a
-# window for its frames.
+# Preferences: undoDepth (undo steps, and redo; 0 turns undo off) and
+# outputLines (output panel lines kept). They start as the saved defaults
+# (/services/preferences/editor, else the ones below) and are live at
+# /run/editor/SESSION/preferences (`ls /run/editor` shows the SESSION): `cat` it,
+# or from a system process `write` the whole line back with the current
+# revision, e.g.
+#   write /run/editor/SESSION/preferences revision=0 undoDepth=300 outputLines=600 history=preserve
+# history=preserve refuses to go below what is in use; history=keep-newest
+# drops the oldest undo steps and output to fit. A change also becomes the
+# saved default for new Editors. A run reports the memory the run policy
+# (/services/run-policy) gives it.
 #
 # Permissions (qos.toml): read /, write /home and /tmp, use /services/compiler
-# and /services/process.
+# and /services/process, read /services/run-policy.
 
 D = use "qos/desktop".
 UI = use "qos/ui".
@@ -53,9 +62,8 @@ coalesces Typing = True.
 coalesces Deleting = True.
 coalesces other = False.
 
-# Limits: undo steps, output lines kept; where the session record lives.
-undoDepth = 200.
-outputLines = 400.
+# The default limits (undo steps, output lines kept); where the session record lives.
+defaults = {revision = 0, undoDepth = 200, outputLines = 400, keepNewest = True}.
 recoveryPath = "/home/.editor/session".
 
 # ---- the session --------------------------------------------------------------
@@ -68,6 +76,7 @@ update (D.Wheel dy dx) m = (wheelBy dy m, Nil).
 update (D.Pointer x y buttons) m = (pointer x y buttons m, Nil).
 update (D.Key k) m = if appKeys m and k != D.ctrl D.keyR and k != D.ctrl D.keyJ then tellRun (D.SendKey m.running k) m
   else if m.mode == Editing then editKey k m else promptKey k m.
+update (D.Arrived token result) m | token < 0 = preferenceResult token result m.
 update (D.Arrived token result) m = arrived token result m.
 update other m = (m, Nil).
 
@@ -107,16 +116,16 @@ editKey k m = case navigate k m of
 # an edit: one undo step per run of typing (or of deleting), one per other edit
 edit kind b m =
   coalesce = kind == m.lastKind and coalesces kind and m.undo != Nil;
-  undos = (if coalesce then m.undo else E.take (undoDepth) ((m.buf, m.version) :: m.undo));
+  undos = (if coalesce then m.undo else E.take m.prefs.undoDepth ((m.buf, m.version) :: m.undo));
   follow {m | buf = b, version = m.nextStamp, nextStamp = m.nextStamp + 1, undo = undos, redo = Nil,
               lastKind = kind, idle = 0, confirm = NoConfirmation, warn = False}.
 moved b m = follow {m | buf = b, lastKind = NoEdit, confirm = NoConfirmation}.
 undo m = case m.undo of
     Nil -> {m | msg = "Nothing to undo", warn = False}
-  | (b, v) :: rest -> follow {m | buf = b, version = v, undo = rest, redo = E.take (undoDepth) ((m.buf, m.version) :: m.redo), lastKind = NoEdit, idle = 0}.
+  | (b, v) :: rest -> follow {m | buf = b, version = v, undo = rest, redo = E.take m.prefs.undoDepth ((m.buf, m.version) :: m.redo), lastKind = NoEdit, idle = 0}.
 redo m = case m.redo of
     Nil -> {m | msg = "Nothing to redo", warn = False}
-  | (b, v) :: rest -> follow {m | buf = b, version = v, redo = rest, undo = E.take (undoDepth) ((m.buf, m.version) :: m.undo), lastKind = NoEdit, idle = 0}.
+  | (b, v) :: rest -> follow {m | buf = b, version = v, redo = rest, undo = E.take m.prefs.undoDepth ((m.buf, m.version) :: m.undo), lastKind = NoEdit, idle = 0}.
 dirty m = m.version != m.savedVersion.
 
 # ---- the prompt: open, save as, find, go to line ------------------------------
@@ -134,11 +143,90 @@ save m = if m.path == "" then (prompt SaveAsPrompt "/home/" m, Nil) else
   text = E.toText m.buf;
   job = case m.baseline of Nil -> D.SaveDocument m.path text | [previous,token] -> D.SaveRevision m.path token text | previous :: _ -> D.SaveFileIfUnchanged m.path previous text;
   issue SaveDocument m.version m.path job {m | msg = "Saving {m.path}", warn = False}.
-sayWith out lines = kept = E.append out lines; trimOutput (outputLines) kept.
+sayWith limit out lines = kept = E.append out lines; trimOutput limit kept.
 excerpt at l = u = trimStartS l; lead = String.len l - String.len u; d = digitsAt u 0;
   if d == 0 or not (E.startsWith " |" (String.sub u d (String.len u - d))) then l else
     shown = "{at (parseInt (String.sub u 0 d))}";
     String.cat (String.cat (spacesS (lead + d - String.len shown)) shown) (String.sub u d (String.len u - d)).
+
+# ---- preferences ------------------------------------------------------------------
+# The preference jobs, and the run budget's, have tokens of their own (below
+# zero), apart from the pending jobs'.
+loadToken = 0 - 1.
+serveToken = 0 - 2.
+saveToken = 0 - 3.
+answerToken = 0 - 4.
+budgetToken = 0 - 5.
+preferenceResult token result m | token == loadToken =
+  next = case result of
+      Ok (D.Value text) -> (case parsePrefs text of
+          Ok p -> {m | prefs = p}
+        | Err why -> note "the saved preferences are not usable ({why}); using the defaults" {m | prefs = {defaults | revision = savedRevision text}})
+    | Ok D.Missing -> m
+    | Err why -> note "no saved preferences ({why}); using the defaults" m
+    | other -> m;
+  (next, [D.Fetch serveToken (D.ServePreferences schema)]).
+preferenceResult token result m | token == serveToken = case result of
+    Ok (D.Serving url) -> ({m | served = url}, Nil)
+  | Ok (D.PreferenceAsked ask "") -> (m, [answer ask (Ok (prefText m))])
+  | Ok (D.PreferenceAsked ask text) -> (case changed text m of
+      Err why -> (m, [answer ask (Err why)])
+    | Ok fresh -> (fresh, [answer ask (Ok (prefText fresh)), D.Fetch saveToken (D.SavePreferences (encode fresh.prefs))]))
+  | Err why -> (note "preferences are not live ({why})" m, Nil)
+  | other -> (m, Nil).
+preferenceResult token result m | token == saveToken = case result of
+    Err why -> (note "preferences changed here, but not saved as the default ({why})" m, Nil)
+  | other -> (m, Nil).
+preferenceResult token result m | token == budgetToken = case result of
+    Ok (D.Budget revision bytes) -> _ = print "editor: run {name m}: the run policy gives it {bytes} bytes (revision {revision})";
+      ({m | out = sayWith m.prefs.outputLines m.out ["run {name m}: the run policy gives it {bytes} bytes (revision {revision})"]}, Nil)
+  | other -> (m, Nil).
+preferenceResult token result m = (m, Nil).
+note why m = {m | out = sayWith m.prefs.outputLines m.out ["preferences: {why}"]}.
+answer ask result = D.Fetch answerToken (D.AnswerPreference ask result).
+encode p = "revision={p.revision} undoDepth={p.undoDepth} outputLines={p.outputLines} history={(if p.keepNewest then "keep-newest" else "preserve")}".
+prefText m = "{encode m.prefs}\nundoUsed={E.count m.undo} redoUsed={E.count m.redo} outputUsed={E.count m.out}\nendpoint={m.served}\n".
+# the fields in their order, all present, nothing else
+parsePrefs text = case splitWords text of
+    [r, u, o, keep] -> (case (field "revision=" r, field "undoDepth=" u, field "outputLines=" o) of
+        (Ok rev, Ok undo, Ok out) ->
+          if keep != "history=keep-newest" and keep != "history=preserve" then Err "history must be preserve or keep-newest"
+          else if out <= 0 then Err "outputLines must be positive"
+          else Ok {revision = rev, undoDepth = undo, outputLines = out, keepNewest = keep == "history=keep-newest"}
+      | other -> Err "expected revision, undoDepth and outputLines as unsigned decimals")
+  | other -> Err "expected revision undoDepth outputLines history, in that order".
+# the words of a line (split at spaces; empty ones dropped)
+splitWords text = wordsGo text 0 0 (String.len text) Nil.
+wordsGo : String -> Int -> (i : Int | measure (n - i)) -> (n : Int) -> List String -> List String .
+wordsGo s st i n acc =
+  if i >= n then E.reverse (if i > st then String.sub s st (i - st) :: acc else acc)
+  else if String.at s i == 32 or String.at s i == 10 then wordsGo s (i + 1) (i + 1) n (if i > st then String.sub s st (i - st) :: acc else acc)
+  else wordsGo s st (i + 1) n acc.
+# a saved record's revision, even when the rest is not this Editor's
+savedRevision text = case splitWords text of
+    r :: rest -> (case field "revision=" r of Ok n -> n | Err why -> 0)
+  | Nil -> 0.
+field key word = n = String.len key;
+  if String.len word <= n or String.sub word 0 n != key then Err "expected {key}N" else number (String.sub word n (String.len word - n)).
+number s = n = String.len s; if n == 0 or n > 18 then Err "not a number: {s}" else numberGo s 0 n 0.
+numberGo : String -> (i : Int | measure (n - i)) -> (n : Int) -> Int -> Result Int String .
+numberGo s i n acc = if i >= n then Ok acc else
+  c = String.at s i;
+  if c < 48 or c > 57 then Err "not a number: {s}" else numberGo s (i + 1) n (acc * 10 + c - 48).
+# A write: the whole line, at the current revision. Nothing changes unless all
+# of it fits; it ends the current run of typing as one undo step.
+changed text m = case parsePrefs text of
+    Err why -> Err why
+  | Ok p -> if p.revision != m.prefs.revision then Err "stale revision; the current revision is {m.prefs.revision}"
+    else
+      undos = E.count m.undo;
+      redos = E.count m.redo;
+      outs = E.count m.out;
+      if not p.keepNewest and (p.undoDepth < undos or p.undoDepth < redos or p.outputLines < outs)
+        then Err "history=preserve: {undos} undo steps, {redos} redo steps and {outs} output lines are kept now; use history=keep-newest to drop the oldest"
+      else Ok {m | prefs = {p | revision = p.revision + 1}, undo = E.take p.undoDepth m.undo, redo = E.take p.undoDepth m.redo,
+                   out = trimOutput p.outputLines m.out, lastKind = NoEdit}.
+schema = "type=EditorPreferences version=2\ndefaults={encode defaults}\nwrite=the whole line, at the current revision; system processes only; nothing changes unless all of it is valid\nundoDepth=0.. undo steps kept, and redo steps; 0 turns undo off\noutputLines=1.. output panel lines kept\nhistory=preserve refuses to go below what is in use; keep-newest drops the oldest undo steps and output\nread=the line, then undoUsed redoUsed outputUsed\nsaved=a change becomes the default for new Editors (/services/preferences/editor)\n".
 
 # ---- what the worker answers ----------------------------------------------------
 arrived token result m = case findJob token m.pending of
@@ -202,14 +290,14 @@ recoveryRecord m = case m.baseline of
 
 init =
   sessionPath = recoveryPath;
-  ({notes = Nil, notesVersion = 0 - 1, buf = E.empty, baseline = Nil, document = 0, path = "", version = 0, savedVersion = 0, nextStamp = 1, recorded = "", idle = 0,
+  ({prefs = defaults, served = "", notes = Nil, notesVersion = 0 - 1, buf = E.empty, baseline = Nil, document = 0, path = "", version = 0, savedVersion = 0, nextStamp = 1, recorded = "", idle = 0,
          top = 0, left = 0, undo = Nil, redo = Nil, lastKind = NoEdit, clip = "",
          mode = Editing, query = "", files = Nil, listed = False, pick = 0, findText = "", msg = "", warn = False,
          out = Nil, outOpen = False, confirm = NoConfirmation, pending = [{token = 1, kind = RestoreSession, document = 0, submitted = "", version = 0, path = sessionPath, wrapped = False}],
          diags = Nil, checking = False, checker = True, checkedVersion = 0 - 1,
          outBack = 0, token = 1, building = False, running = 0, polling = False, partial = "", heard = 0, appRun = False, progView = Nil, progFocus = False, w = 960, h = 530, focused = True,
          down = False, capture = 0 - 1, wheel = 0, scroll = 0, dragY = 0, dragScroll = 0, dragged = False},
-        [D.Fetch 1 (D.ReadFile sessionPath)]).
+        [D.Fetch 1 (D.ReadFile sessionPath), D.Fetch loadToken D.LoadPreferences]).
 
 # ---- geometry, shared by the view, the pointer and scrolling -------------------
 geo m =
@@ -339,7 +427,7 @@ build m = if m.building then ({m | msg = "Already building", warn = False}, Nil)
   else if not (colored m) then ({m | msg = "Only FP-RISC (.fpr) files build", warn = True}, Nil) else
   (wrapped, src) = package m;
   issueAs wrapped BuildSource m.version m.path (D.Compile (if wrapped then runProfile else buildProfile) src)
-    {m | building = True, checker = True, outOpen = True, outBack = 0, out = sayWith m.out ["", "build {name m}: compiling..."], msg = "Building {name m}", warn = False}.
+    {m | building = True, checker = True, outOpen = True, outBack = 0, out = sayWith m.prefs.outputLines m.out ["", "build {name m}: compiling..."], msg = "Building {name m}", warn = False}.
 # a program is built as Run packages it -- so ^R after ^B is the daemon's
 # cached package -- and a module as it is
 package m = src = E.toText m.buf;
@@ -357,16 +445,16 @@ run m =
   else
     isApp = Prog.hasApp m.buf.lines;
     issueAs True RunSource m.version m.path (D.Compile runProfile (if isApp then Prog.wrapApp (E.toText m.buf) else Prog.wrap (E.toText m.buf)))
-      {m | building = True, appRun = isApp, progView = Nil, progFocus = False, checker = True, outOpen = True, outBack = 0, partial = "", out = sayWith m.out ["", "run {name m}: compiling..."], msg = "Building {name m} to run it", warn = False}.
+      {m | building = True, appRun = isApp, progView = Nil, progFocus = False, checker = True, outOpen = True, outBack = 0, partial = "", out = sayWith m.prefs.outputLines m.out ["", "run {name m}: compiling..."], msg = "Building {name m} to run it", warn = False}.
 runBuilt p result m = case result of
     Ok (D.Text qa) -> issue StartRun 0 "" (if m.appRun then D.StartApp qa (progCols m) (progRows m) else D.Start qa) {m | building = False, diags = (if p.version == m.version then Nil else m.diags), msg = "Starting {name m}", warn = False}
   | Err why -> failedBuild "run" p why m
   | other -> ({m | building = False, msg = "Run answered oddly", warn = True}, Nil).
 runStarted result m = case result of
     Ok (D.Started id pid) -> _ = print "editor: run {name m}: started (pid {pid})";
-      ({m | running = id, heard = 0, progFocus = m.appRun, out = sayWith m.out ["run {name m}: started (pid {pid}) -- ^R stops it"],
-          msg = (if m.appRun then "{name m} has the keys -- ^J gives them back, ^R stops it" else "Running {name m} -- ^R stops it"), warn = False}, Nil)
-  | Err why -> ({m | out = sayWith m.out ["run {name m}: could not start: {why}"], outOpen = True, msg = "Could not start {name m}: {why}", warn = True}, Nil)
+      ({m | running = id, heard = 0, progFocus = m.appRun, out = sayWith m.prefs.outputLines m.out ["run {name m}: started (pid {pid}) -- ^R stops it"],
+          msg = (if m.appRun then "{name m} has the keys -- ^J gives them back, ^R stops it" else "Running {name m} -- ^R stops it"), warn = False}, [D.Fetch budgetToken D.RunBudget])
+  | Err why -> ({m | out = sayWith m.prefs.outputLines m.out ["run {name m}: could not start: {why}"], outOpen = True, msg = "Could not start {name m}: {why}", warn = True}, Nil)
   | other -> ({m | msg = "Run answered oddly", warn = True}, Nil).
 pollRun m = if m.running <= 0 or m.polling then (m, Nil) else issue PollRun 0 "" (if m.appRun then D.PollApp m.running else D.Poll m.running) {m | polling = True}.
 polled result m = case result of
@@ -385,11 +473,11 @@ printed text m = if String.len text == 0 then m else
   whole = String.cat m.partial text;
   lines = E.splitLines whole;
   shown = (if E.endsWith "\n" whole then dropLastEmpty lines else allButLast lines);
-  {m | partial = (if E.endsWith "\n" whole then "" else lastOf lines), out = sayWith m.out shown, heard = m.heard + E.count shown, outOpen = True}.
+  {m | partial = (if E.endsWith "\n" whole then "" else lastOf lines), out = sayWith m.prefs.outputLines m.out shown, heard = m.heard + E.count shown, outOpen = True}.
 ended how m =
   rest = (if String.len m.partial > 0 then [m.partial] else Nil);
   _ = print "editor: run {name m}: {how} ({m.heard + E.count rest} lines of output)";
-  {m | running = 0, polling = False, partial = "", appRun = False, progFocus = False, progView = Nil, out = sayWith m.out (E.append rest ["run {name m}: {how}"]), outOpen = True,
+  {m | running = 0, polling = False, partial = "", appRun = False, progFocus = False, progView = Nil, out = sayWith m.prefs.outputLines m.out (E.append rest ["run {name m}: {how}"]), outOpen = True,
     msg = (if how == "finished" then "{name m} finished" else "{name m}: {how}"), warn = how != "finished" and how != "stopped"}.
 allButLast : (xs : List String | measure xs) -> List String .
 allButLast xs = case xs of Nil -> Nil | x :: rest -> (if E.count rest == 0 then Nil else x :: allButLast rest).
@@ -551,7 +639,7 @@ saved p result m = case result of
   | other -> ({m | msg = "Save answered oddly", warn = True}, Nil).
 built p result m = case result of
     Ok (D.Text qa) -> _ = print "editor: build {name m}: ok";
-      ({m | building = False, out = sayWith m.out ["build {name m}: ok (a {String.len qa / 1024} KiB package)"],
+      ({m | building = False, out = sayWith m.prefs.outputLines m.out ["build {name m}: ok (a {String.len qa / 1024} KiB package)"],
       diags = (if p.version == m.version then Nil else m.diags), msg = "Built {name m}: no errors", warn = False}, Nil)
   | Err why -> failedBuild "build" p why m
   | other -> ({m | building = False, msg = "Build answered oddly", warn = True}, Nil).
@@ -567,7 +655,7 @@ failedBuild what p why m =
   jumped = (if line > 0 then moved (E.gotoPos line column m.buf) m else m);
   _ = print "editor: {what} {name m}: failed{(if line > 0 then " at line {line}" else "")}";
   ({jumped | building = False,
-    out = sayWith m.out (E.append (tidyLines (name m) at False lines) ["{what} {name m}: failed"]), outOpen = True,
+    out = sayWith m.prefs.outputLines m.out (E.append (tidyLines (name m) at False lines) ["{what} {name m}: failed"]), outOpen = True,
     outBack = E.count lines + 1, diags = (if p.version == m.version then diagnose p.wrapped src m.buf.lines lines else m.diags),
     msg = (if line > 0 then "{(if what == "run" then "Run" else "Build")} failed at line {line} -- ^J shows the output" else "{(if what == "run" then "Run" else "Build")} failed -- ^J shows the output"), warn = True}, Nil).
 checked p result m = if p.version != m.version then {m | checking = False} else case result of

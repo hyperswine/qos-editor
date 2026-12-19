@@ -11,7 +11,7 @@ entry = "src/editor.fpr"
 target = "qos-portable"
 
 [sdk]
-version = "0.9.3"
+version = "0.9.4"
 
 [permissions]
 "/" = "read"
@@ -19,3 +19,4 @@ version = "0.9.3"
 "/tmp" = "write"
 "/services/compiler" = "use"
 "/services/process" = "use"
+"/services/run-policy" = "read"
