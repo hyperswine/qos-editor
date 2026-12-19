@@ -20,4 +20,4 @@ Keys: ^S save, ^shift-S save as, ^O open, ^N new, ^F find, ^G go to line, ^Z/^Y 
 
 Builds and live checks need the compiler daemon (`qos-fprd`) on `$FPRD_SOCK`; `qos run` does not start one yet, and without it the Editor says "no compiler server".
 
-^R runs a program with a `main` as a confined process of its own (SDK 0.9.2): its output goes to the output panel and ^R again stops it. Not here yet: running a program with an `app` (it needs a window), live preferences or the control endpoints of the onboard Editor.
+^R runs a program with a `main` as a confined process of its own (SDK 0.9.2): its output goes to the output panel and ^R again stops it. A program with an `app` (std/hosted: init, update, view, subs) runs in the panel (SDK 0.9.3): its frames drawn there and the keys its own; ^J gives them back to the text and to it again. It may use files under `/home/` only, and asks the Editor for each. Not here yet: live preferences or the control endpoints of the onboard Editor.

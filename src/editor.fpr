@@ -15,7 +15,10 @@
 #   diagnostics in the output panel, the caret on the first error
 #   ^R run: a program with a `main` built and started as a confined process
 #   of its own (the Start job); what it prints goes to the output panel, and
-#   ^R again stops it. It ends with the Editor.
+#   ^R again stops it. It ends with the Editor. A program with an `app`
+#   (std/hosted) runs in the panel: its frames drawn there, the keys its own
+#   (^J hands them back to the text and to it again), its file requests
+#   checked and done by the Editor (under /home/ only).
 #   ^J show or hide the output panel
 #   live checks: a moment after the typing stops, the compiler's front end
 #   marks the gutter, counts the problems in the header, and names the one
@@ -42,7 +45,7 @@ Prog = use "qos/program".
 Qsh = use "qos/qsh".
 
 JobKind = Type (OpenDocument | ListDocuments | SaveDocument | KeepSession | BuildSource | RestoreSession | CheckSource
-               | RunSource | StartRun | PollRun | StopRun).
+               | RunSource | StartRun | PollRun | StopRun | TellRun | ProgramFile).
 PromptMode = Type (Editing | OpenPrompt | SaveAsPrompt | FindPrompt | GotoPrompt).
 Confirmation = Type (NoConfirmation | DiscardForOpen String | DiscardForNew).
 EditKind = Type (NoEdit | Typing | LineBreak | Clipboard | Structural | Deleting).
@@ -56,13 +59,15 @@ outputLines = 400.
 recoveryPath = "/home/.editor/session".
 
 # ---- the session --------------------------------------------------------------
-update (D.Resize w h) m = (follow (UI.resize w h m), Nil).
+update (D.Resize w h) m = sized = follow (UI.resize w h m);
+  if sized.running > 0 and sized.appRun then tellRun (D.SendSize sized.running (progCols sized) (progRows sized)) sized else (sized, Nil).
 update (D.Focus active) m = (UI.focus active m, Nil).
 update D.Cancel m = (UI.focus m.focused m, Nil).
 update D.Tick m = tick m.
 update (D.Wheel dy dx) m = (wheelBy dy m, Nil).
 update (D.Pointer x y buttons) m = (pointer x y buttons m, Nil).
-update (D.Key k) m = if m.mode == Editing then editKey k m else promptKey k m.
+update (D.Key k) m = if appKeys m and k != D.ctrl D.keyR and k != D.ctrl D.keyJ then tellRun (D.SendKey m.running k) m
+  else if m.mode == Editing then editKey k m else promptKey k m.
 update (D.Arrived token result) m = arrived token result m.
 update other m = (m, Nil).
 
@@ -73,7 +78,7 @@ editKey k m | k == D.ctrl D.keyO = openPicker m.
 editKey k m | k == D.ctrl D.keyN = (newFile m, Nil).
 editKey k m | k == D.ctrl D.keyF = (prompt FindPrompt (findSeed m) m, Nil).
 editKey k m | k == D.ctrl D.keyG = (prompt GotoPrompt "" m, Nil).
-editKey k m | k == D.ctrl D.keyJ = ({m | outOpen = not m.outOpen}, Nil).
+editKey k m | k == D.ctrl D.keyJ = if m.running > 0 and m.appRun then ({m | progFocus = not m.progFocus, outOpen = True}, Nil) else ({m | outOpen = not m.outOpen}, Nil).
 editKey k m | k == D.ctrl D.keyB and worksheet m = (refreshSheet m, Nil).
 editKey k m | k == D.ctrl D.keyB = build m.
 editKey k m | k == D.ctrl D.keyR = run m.
@@ -202,7 +207,7 @@ init =
          mode = Editing, query = "", files = Nil, listed = False, pick = 0, findText = "", msg = "", warn = False,
          out = Nil, outOpen = False, confirm = NoConfirmation, pending = [{token = 1, kind = RestoreSession, document = 0, submitted = "", version = 0, path = sessionPath, wrapped = False}],
          diags = Nil, checking = False, checker = True, checkedVersion = 0 - 1,
-         outBack = 0, token = 1, building = False, running = 0, polling = False, partial = "", heard = 0, w = 960, h = 530, focused = True,
+         outBack = 0, token = 1, building = False, running = 0, polling = False, partial = "", heard = 0, appRun = False, progView = Nil, progFocus = False, w = 960, h = 530, focused = True,
          down = False, capture = 0 - 1, wheel = 0, scroll = 0, dragY = 0, dragScroll = 0, dragged = False},
         [D.Fetch 1 (D.ReadFile sessionPath)]).
 
@@ -215,7 +220,7 @@ geo m =
   headH = 30 * s / 1000;
   gap = 8 * s / 1000;
   barH = 34 * s / 1000;
-  panelRows = (if m.mode == OpenPrompt then 8 else if m.outOpen then 7 else 0);
+  panelRows = (if m.mode == OpenPrompt then 8 else if m.appRun then 14 else if m.outOpen then 7 else 0);
   panelH = (if panelRows == 0 then 0 else panelRows * pitch + 2 * gap + 18 * s / 1000);
   textY = a.margin + headH + gap;
   textH = E.imax pitch (m.h - 2 * a.margin - headH - barH - 2 * gap - panelH - (if panelH > 0 then gap else 0));
@@ -348,23 +353,27 @@ run m =
   if m.running > 0 then issue StopRun 0 "" (D.Stop m.running) {m | msg = "Stopping {name m}", warn = False}
   else if m.building then ({m | msg = "Already building", warn = False}, Nil)
   else if not (colored m) then ({m | msg = "Only FP-RISC (.fpr) programs run", warn = True}, Nil)
-  else if Prog.hasApp m.buf.lines then ({m | msg = "Programs with an app need a window: not in this Editor yet (^B builds)", warn = True}, Nil)
-  else if not (Prog.hasMain m.buf.lines) then ({m | msg = "Nothing to run: {name m} has no main", warn = True}, Nil)
+  else if not (Prog.hasApp m.buf.lines) and not (Prog.hasMain m.buf.lines) then ({m | msg = "Nothing to run: {name m} has no main or app", warn = True}, Nil)
   else
-    issueAs True RunSource m.version m.path (D.Compile runProfile (Prog.wrap (E.toText m.buf)))
-      {m | building = True, checker = True, outOpen = True, outBack = 0, partial = "", out = sayWith m.out ["", "run {name m}: compiling..."], msg = "Building {name m} to run it", warn = False}.
+    isApp = Prog.hasApp m.buf.lines;
+    issueAs True RunSource m.version m.path (D.Compile runProfile (if isApp then Prog.wrapApp (E.toText m.buf) else Prog.wrap (E.toText m.buf)))
+      {m | building = True, appRun = isApp, progView = Nil, progFocus = False, checker = True, outOpen = True, outBack = 0, partial = "", out = sayWith m.out ["", "run {name m}: compiling..."], msg = "Building {name m} to run it", warn = False}.
 runBuilt p result m = case result of
-    Ok (D.Text qa) -> issue StartRun 0 "" (D.Start qa) {m | building = False, diags = (if p.version == m.version then Nil else m.diags), msg = "Starting {name m}", warn = False}
+    Ok (D.Text qa) -> issue StartRun 0 "" (if m.appRun then D.StartApp qa (progCols m) (progRows m) else D.Start qa) {m | building = False, diags = (if p.version == m.version then Nil else m.diags), msg = "Starting {name m}", warn = False}
   | Err why -> failedBuild "run" p why m
   | other -> ({m | building = False, msg = "Run answered oddly", warn = True}, Nil).
 runStarted result m = case result of
     Ok (D.Started id pid) -> _ = print "editor: run {name m}: started (pid {pid})";
-      ({m | running = id, heard = 0, out = sayWith m.out ["run {name m}: started (pid {pid}) -- ^R stops it"], msg = "Running {name m} -- ^R stops it", warn = False}, Nil)
+      ({m | running = id, heard = 0, progFocus = m.appRun, out = sayWith m.out ["run {name m}: started (pid {pid}) -- ^R stops it"],
+          msg = (if m.appRun then "{name m} has the keys -- ^J gives them back, ^R stops it" else "Running {name m} -- ^R stops it"), warn = False}, Nil)
   | Err why -> ({m | out = sayWith m.out ["run {name m}: could not start: {why}"], outOpen = True, msg = "Could not start {name m}: {why}", warn = True}, Nil)
   | other -> ({m | msg = "Run answered oddly", warn = True}, Nil).
-pollRun m = if m.running <= 0 or m.polling then (m, Nil) else issue PollRun 0 "" (D.Poll m.running) {m | polling = True}.
+pollRun m = if m.running <= 0 or m.polling then (m, Nil) else issue PollRun 0 "" (if m.appRun then D.PollApp m.running else D.Poll m.running) {m | polling = True}.
 polled result m = case result of
     Ok (D.Output text running how) -> if running then (printed text m, Nil) else (ended how (printed text m), Nil)
+  | Ok (D.AppOutput text running how frames asks) ->
+      shown = {(printed text m) | progView = lastFrame frames m.progView};
+      if running then askAll asks shown Nil else (ended how shown, Nil)
   | Err why -> if m.running > 0 then (ended why m, Nil) else (m, Nil)
   | other -> (m, Nil).
 stopped result m = case result of
@@ -380,12 +389,45 @@ printed text m = if String.len text == 0 then m else
 ended how m =
   rest = (if String.len m.partial > 0 then [m.partial] else Nil);
   _ = print "editor: run {name m}: {how} ({m.heard + E.count rest} lines of output)";
-  {m | running = 0, polling = False, partial = "", out = sayWith m.out (E.append rest ["run {name m}: {how}"]), outOpen = True,
+  {m | running = 0, polling = False, partial = "", appRun = False, progFocus = False, progView = Nil, out = sayWith m.out (E.append rest ["run {name m}: {how}"]), outOpen = True,
     msg = (if how == "finished" then "{name m} finished" else "{name m}: {how}"), warn = how != "finished" and how != "stopped"}.
 allButLast : (xs : List String | measure xs) -> List String .
 allButLast xs = case xs of Nil -> Nil | x :: rest -> (if E.count rest == 0 then Nil else x :: allButLast rest).
 dropLastEmpty lines = if lastOf lines == "" then allButLast lines else lines.
 runProfile = "plugin:0:qedrun".
+
+# ---- an app program's window --------------------------------------------------
+# A program with an `app` (std/hosted) draws its frames in the output panel and
+# has the keys while progFocus (^J hands them back). It holds no file access:
+# each request it makes comes here, is checked (under /home only) and done
+# with the Editor's own jobs, and the answer goes back with its token.
+progCols m = g = geo {m | outOpen = True}; E.imax 20 ((g.contentW - 2 * g.gap) * 1000 / (E.imax 1 (g.em * 600))).
+progRows m = g = geo {m | outOpen = True}; E.imax 3 (g.panelRows - 1).
+lastFrame : (zs : List (List String) | measure zs) -> List String -> List String .
+lastFrame zs kept = case zs of Nil -> kept | z :: rest -> lastFrame rest z.
+tellRun x m = if m.running <= 0 or not m.appRun then (m, Nil) else issue TellRun 0 "" x m.
+appKeys m = m.running > 0 and m.appRun and m.progFocus and m.mode == Editing.
+askAll : (zs : List _ | measure zs) -> _ -> _ -> _ .
+askAll zs m cmds = case zs of
+    Nil -> (m, cmds)
+  | z :: rest -> (token, req) = z; (m2, c) = ask token req m; askAll rest m2 (E.append cmds c).
+inHome path = E.startsWith "/home/" path and not (E.endsWith "/" path) and strIndexOf ".." path < 0.
+ask token req m = case req of
+    D.ReadRequest path -> if inHome path then issue ProgramFile token path (D.ReadFile path) m else refuse token path m
+  | D.WriteRequest path text -> if inHome path then issue ProgramFile token path (D.WriteFile path text) m else refuse token path m
+  | D.AppendRequest path text -> if inHome path then issue ProgramFile token path (D.AppendFile path text) m else refuse token path m
+  | D.RemoveRequest path -> if inHome path then issue ProgramFile token path (D.DeleteFile path) m else refuse token path m
+  | D.ListRequest prefix -> if E.startsWith "/home" prefix and strIndexOf ".." prefix < 0 then issue ProgramFile token prefix D.ListUrls m else refuse token prefix m.
+refuse token path m = tellRun (D.SendAnswer m.running token (D.AnswerFailed "{path}: a program may use files under /home/ only")) m.
+# the Editor's answer, as the program's: the request's token is p.version
+answerProgram p result m = if m.running <= 0 or not m.appRun then (m, Nil) else
+  answer = (case result of
+      Ok (D.Text t) -> D.AnswerText t
+    | Ok D.Missing -> D.AnswerFailed "{p.path}: no such file"
+    | Ok (D.Lines urls note) -> D.AnswerNames (filterS (fn u -> E.startsWith p.path u) urls)
+    | Ok other -> D.AnswerDone
+    | Err why -> D.AnswerFailed why);
+  tellRun (D.SendAnswer m.running p.version answer) m.
 trimOutput limit lines = n = E.count lines; if n > limit then E.dropN (n - limit) lines else lines.
 # the compiler names the daemon's copy of the source: show the buffer's name
 # and, for a run, the line as the buffer numbers it (the Run entry is one
@@ -444,7 +486,9 @@ settle p result m = case p.kind of
   | RunSource -> runBuilt p result m
   | StartRun -> runStarted result m
   | PollRun -> polled result {m | polling = False}
-  | StopRun -> stopped result m.
+  | StopRun -> stopped result m
+  | TellRun -> (m, Nil)
+  | ProgramFile -> answerProgram p result m.
 restoreSession frame m =
   stop = strIndexOf "\n" frame;
   header = String.sub frame 0 stop;
@@ -732,7 +776,12 @@ wordEnd l i n = if i < n and E.isWord (String.at l i) then wordEnd l (i + 1) n e
 keyword w = memberS w ["case", "of", "if", "then", "else", "fn", "use", "unsafe", "profile", "module", "program",
   "Type", "True", "False", "Nil", "Unit", "and", "or", "not"].
 
-panel m g = if g.panelH == 0 then Nil else [gapBox g.gap, (if m.mode == OpenPrompt then picker m g else outputPanel m g)].
+panel m g = if g.panelH == 0 then Nil else [gapBox g.gap, (if m.mode == OpenPrompt then picker m g else if m.running > 0 and m.appRun then programPanel m g else outputPanel m g)].
+# an app program's latest frame, a line each
+programPanel m g =
+  title = (if m.progFocus then "PROGRAM   {name m} has the keys -- ^J gives them back, ^R stops it" else "PROGRAM   {name m} -- ^J gives it the keys, ^R stops it");
+  Sc.box [Sc.col, Sc.width g.contentW, Sc.height g.panelH, Sc.pad g.gap, Sc.round (10 * g.s / 1000), Sc.bg (10, 26, 30), Sc.clip]
+    (lbl g 11 (if m.progFocus then accent else dim) title :: mapS (outLine g) (E.take (g.panelRows - 1) m.progView)).
 # the newest lines; after a failed build, from the start of its diagnostics
 outputPanel m g =
   rowsN = g.panelRows - 1;
